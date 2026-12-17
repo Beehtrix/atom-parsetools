@@ -133,6 +133,32 @@ const checkEngine = (engine, env) => {
   ]) {
     load(withConfig, out, name);
   }
+  const namespaces = load(withConfig, out, "src/namespaces.ts");
+  assert.deepEqual(
+    namespaces.ast.program.body.map((node) => node.type),
+    ["TSModuleDeclaration", "ExportNamedDeclaration"],
+    "readonly.X namespace reference emits a TypeScript namespace and type nodes"
+  );
+  const nsModule = namespaces.ast.program.body[0];
+  assert.equal(nsModule.kind, "namespace");
+  assert.equal(nsModule.id?.name, "readonly");
+  const nsNodes = nodesOf(namespaces.ast);
+  assert.ok(
+    nsNodes.some(
+      (node) => node.type === "TSInterfaceDeclaration" && node.id?.name === "Options"
+    ),
+    "the interface inside the readonly namespace is kept"
+  );
+  const typeRef = nsNodes.find((node) => node.type === "TSTypeReference");
+  assert.ok(typeRef, "the parameter annotation is a TSTypeReference");
+  assert.equal(typeRef.typeName?.type, "TSQualifiedName");
+  assert.equal(typeRef.typeName?.left?.name, "readonly");
+  assert.equal(typeRef.typeName?.right?.name, "Options");
+  assert.equal(
+    namespaces.code.slice(typeRef.start, typeRef.end),
+    "readonly.Options",
+    "the type reference keeps its offets"
+  );
 
   const noConfig = join(fixtures, "no-config");
   const plainOut = runAstgen(noConfig, env);

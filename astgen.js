@@ -80,8 +80,11 @@ if (
 // `keyof.X` namespace references; a project without its own `lib` gets
 // lib.esnext instead of lib.es2022 (ES2026 and proposal APIs such as
 // Map.prototype.getOrInsert and Promise.allKeyed are typed); and declaration
-// files with import attributes on ambient modules are parsed.
-const ASTGEN_VERSION = "4.8.0";
+// files with import attributes on ambient modules are parsed. 4.8.1: TypeScript
+// files with a namespace or qualified type named `readonly`, `keyof` or `unique`
+// parse as TypeScript ASTs (`TSModuleDeclaration`, `TSTypeReference` with a
+// `TSQualifiedName`) instead of falling back to the Flow parser.
+const ASTGEN_VERSION = "4.8.1";
 
 const HELP_TEXT = `Options:
   -i, --src      Source directory                                 [default: "."]
@@ -750,6 +753,262 @@ const maskAmbientModuleAttributes = (code) =>
     (_match, head, clause) => head + clause.replace(/[^\r\n]/g, " ")
   );
 
+// TypeScript 7.1 parses `readonly`, `keyof` and `unique` as namespace names and qualified type
+// prefixes (`declare namespace readonly { ... }`, `let v: readonly.Options`), which Babel 8's
+// TypeScript plugin rejects (babel/babel#18858). Before astgen falls back to the Flow parser, a
+// TypeScript file with such a name is parsed again over a length-preserving buffer where the name
+// is swapped for a placeholder identifier of the same length; the placeholder names are restored
+// on the resulting AST. Every offset, line and column still indexes the original file.
+const typeNamespacePlaceholders = {
+  readonly: "readonl_",
+  keyof: "keyo_",
+  unique: "uniqu_"
+};
+const originalTypeNamespaceNames = new Map(
+  Object.entries(typeNamespacePlaceholders).map(([name, placeholder]) => [
+    placeholder,
+    name
+  ])
+);
+
+const isTypeScriptSourceFile = (file) => /\.[cm]?tsx?$/i.test(file);
+
+const maskTypeNamespaceKeywords = (code) => {
+  const chars = code.split("");
+  const n = code.length;
+  let changed = false;
+  let i = 0;
+  let prevWord = "";
+  let prevSignificant = "";
+  const regexPrefixChars = "([{=:,;!?&|+-*%^~<>";
+  const regexPrefixWords = new Set([
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "do",
+    "else",
+    "yield",
+    "await"
+  ]);
+  const stack = [{ mode: "code", depth: 0 }];
+  const skipTrivia = (from) => {
+    let j = from;
+    while (j < n) {
+      const ch = code[j];
+      if (ch === "/" && code[j + 1] === "/") {
+        j += 2;
+        while (j < n && code[j] !== "\n" && code[j] !== "\r") j++;
+      } else if (ch === "/" && code[j + 1] === "*") {
+        j += 2;
+        while (j < n && !(code[j] === "*" && code[j + 1] === "/")) j++;
+        j += 2;
+      } else if (/\s/.test(ch)) {
+        j++;
+      } else {
+        break;
+      }
+    }
+    return j;
+  };
+  while (i < n) {
+    const top = stack[stack.length - 1];
+    const ch = code[i];
+    if (top.mode === "template") {
+      if (ch === "\\") {
+        i += 2;
+      } else if (ch === "`") {
+        stack.pop();
+        prevSignificant = "`";
+        prevWord = "";
+        i++;
+      } else if (ch === "$" && code[i + 1] === "{") {
+        stack.push({ mode: "code", depth: 0 });
+        prevSignificant = "";
+        prevWord = "";
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === "/" && code[i + 1] === "/") {
+      i += 2;
+      while (i < n && code[i] !== "\n" && code[i] !== "\r") i++;
+      continue;
+    }
+    if (ch === "/" && code[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      i++;
+      while (i < n) {
+        if (code[i] === "\\") i += 2;
+        else if (code[i] === ch) {
+          i++;
+          break;
+        } else i++;
+      }
+      prevSignificant = ch;
+      prevWord = "";
+      continue;
+    }
+    if (ch === "`") {
+      stack.push({ mode: "template" });
+      i++;
+      continue;
+    }
+    if (ch === "/") {
+      const canStartRegex =
+        prevSignificant === "" ||
+        regexPrefixChars.includes(prevSignificant) ||
+        regexPrefixWords.has(prevWord);
+      if (canStartRegex) {
+        let j = i + 1;
+        let inClass = false;
+        while (j < n) {
+          const c = code[j];
+          if (c === "\\") {
+            j += 2;
+          } else if (c === "[") {
+            inClass = true;
+            j++;
+          } else if (c === "]") {
+            inClass = false;
+            j++;
+          } else if (c === "/" && !inClass) {
+            j++;
+            break;
+          } else if (c === "\n" || c === "\r") {
+            break;
+          } else {
+            j++;
+          }
+        }
+        while (j < n && /[a-z]/i.test(code[j])) j++;
+        prevSignificant = "/";
+        prevWord = "";
+        i = j;
+        continue;
+      }
+      prevSignificant = "/";
+      prevWord = "";
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(code[j])) j++;
+      const token = code.slice(i, j);
+      if (Object.prototype.hasOwnProperty.call(typeNamespacePlaceholders, token)) {
+        const next = skipTrivia(j);
+        const isNamespaceDeclarationName =
+          prevWord === "namespace" || prevWord === "module";
+        const isQualifiedTypePrefix = code[next] === ".";
+        if (isNamespaceDeclarationName || isQualifiedTypePrefix) {
+          const placeholder = typeNamespacePlaceholders[token];
+          for (let k = 0; k < placeholder.length; k++) {
+            chars[i + k] = placeholder[k];
+          }
+          changed = true;
+        }
+      }
+      prevWord = token;
+      prevSignificant = "a";
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9a-zA-Z_.]/.test(code[j])) j++;
+      prevSignificant = "0";
+      prevWord = "";
+      i = j;
+      continue;
+    }
+    if (ch === "{") {
+      top.depth++;
+      prevSignificant = ch;
+      prevWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (top.depth === 0 && stack.length > 1) {
+        stack.pop();
+      } else {
+        top.depth--;
+      }
+      prevSignificant = ch;
+      prevWord = "";
+      i++;
+      continue;
+    }
+    prevSignificant = ch;
+    prevWord = "";
+    i++;
+  }
+  return changed ? chars.join("") : code;
+};
+
+const restoreTypeNamespaceNames = (node) => {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      restoreTypeNamespaceNames(child);
+    }
+    return;
+  }
+  if (!node || typeof node !== "object") {
+    return;
+  }
+  if (
+    typeof node.name === "string" &&
+    originalTypeNamespaceNames.has(node.name)
+  ) {
+    node.name = originalTypeNamespaceNames.get(node.name);
+  }
+  if (
+    node.loc &&
+    typeof node.loc.identifierName === "string" &&
+    originalTypeNamespaceNames.has(node.loc.identifierName)
+  ) {
+    node.loc.identifierName = originalTypeNamespaceNames.get(
+      node.loc.identifierName
+    );
+  }
+  if (node.type === "JSXText") {
+    for (const [placeholder, original] of originalTypeNamespaceNames) {
+      if (typeof node.value === "string" && node.value.includes(placeholder)) {
+        node.value = node.value.split(placeholder).join(original);
+      }
+      if (
+        node.extra &&
+        typeof node.extra.raw === "string" &&
+        node.extra.raw.includes(placeholder)
+      ) {
+        node.extra.raw = node.extra.raw.split(placeholder).join(original);
+      }
+    }
+  }
+  for (const key of Object.keys(node)) {
+    if (key === "loc" || key === "tokens") continue;
+    restoreTypeNamespaceNames(node[key]);
+  }
+};
+
 /**
  * Convert a single JS/TS code snippet to AST
  */
@@ -811,6 +1070,24 @@ const codeToJsAstOnce = (file, code, projectType) => {
         return parse(code, nonJsxTypeScriptFallbackOptions);
       } catch {
         // Fall through to the broader parser fallback chain below.
+      }
+    }
+    if (projectType !== "flow" && isTypeScriptSourceFile(file)) {
+      const masked = maskTypeNamespaceKeywords(code);
+      if (masked !== code) {
+        for (const options of [
+          primaryOptions,
+          nonJsxTypeScriptFallbackOptions
+        ]) {
+          if (!options) continue;
+          try {
+            const ast = parse(masked, options);
+            restoreTypeNamespaceNames(ast);
+            return ast;
+          } catch {
+            // Try the next TypeScript option set.
+          }
+        }
       }
     }
     try {
